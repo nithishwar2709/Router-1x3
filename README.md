@@ -292,15 +292,268 @@ The register block temporarily stores the header, internal parity, received pari
 
 ### 5.1 RTL Implementation
 
-<!-- Insert Register RTL Screenshot Here -->
+```
+module router_reg(
+	input clock, resetn, pkt_valid, fifo_full, lfd_state, ld_state, laf_state, full_state, detect_add, rst_int_reg,
+	input [7:0] data_in,
+	output reg [7:0] dout,
+	output reg parity_done, low_pkt_valid, err
+	);
+	
+	reg [7:0] header, int_reg, internal_parity, packet_parity;
+	
+	//dout logic
+	always @(posedge clock)
+		begin 
+			if(!resetn)
+				dout <= 8'b0;
+			else if(detect_add && pkt_valid && (data_in[1:0] != 2'b11))
+				dout <= dout;
+			else if(lfd_state)
+				dout <= header;
+			else if(ld_state && !fifo_full)
+				dout <= data_in;
+			else if(ld_state && fifo_full)
+				dout <= dout;
+			else if(laf_state)
+				dout <= int_reg;
+		end
+		
+	// Header logic
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				header <= 8'b0;
+			else if(detect_add && pkt_valid && (data_in[1:0] != 2'b11))
+				header <= data_in;
+		end
+		
+	//byte that arrived while the fifo was full (payload or parity)
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				int_reg <= 8'b0;
+			else if(ld_state && fifo_full)
+				int_reg <= data_in; // this implies the FIFO Full State from the FSM transition diagram
+		end
+				
+	/*low packet valid, when low_packet_valid is low , then we shall load data , 
+			if the low_packet_valid is high we can load parity*/
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				low_pkt_valid <= 1'b0;
+			else if(rst_int_reg)
+				low_pkt_valid <= 1'b0; // load data
+			else if(ld_state && !pkt_valid)
+				low_pkt_valid <= 1'b1; // load parity
+		end
+	
+	//parity byte has been captured
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				parity_done <= 1'b0;
+			else if(detect_add)
+				parity_done <= 1'b0;
+			else if((ld_state && !fifo_full && !pkt_valid) || (laf_state && !low_pkt_valid && !parity_done))
+				parity_done <= 1'b1;
+		end
+		
+	
+	//internal parity calculation
+	always @(posedge clock)
+		begin 
+			if(!resetn)
+				internal_parity <= 8'b0;
+			else if(detect_add)
+				internal_parity <= 8'b0;
+			else if(lfd_state && pkt_valid)
+				internal_parity <= internal_parity ^ header;
+			else if(pkt_valid && ld_state && !full_state)
+				internal_parity <= internal_parity ^ data_in;
+		end
+		
+	//packet_parity calculation
+	always @(posedge clock)
+		begin 
+			if(!resetn)
+				packet_parity <= 8'b0;
+			else if(detect_add)
+				packet_parity <= 8'b0;
+			else if(ld_state && !pkt_valid)
+				packet_parity <= data_in;
+		end
+		
+	//error flag
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				err <= 1'b0;
+			else if(parity_done)
+				err <= (internal_parity != packet_parity);
+			else
+				err <= 1'b0;
+		end
+		
+endmodule
+
+```
 
 ### 5.2 Testbench Implementation
 
-<!-- Insert Register Testbench Screenshot Here -->
+```
+module router_reg_tb;
+	reg clock, resetn, pkt_valid, fifo_full, lfd_state, ld_state, laf_state, full_state, detect_add, rst_int_reg;
+	reg [7:0] data_in;
+	wire [7:0] dout;
+	wire parity_done, low_pkt_valid, err;
+	
+	integer i; 
+	reg [7:0] header, payload_data, parity;
+	reg [5:0] payload_len;
+	reg [1:0] addr;
+	
+	router_reg DUT(.clock(clock), .resetn(resetn), .pkt_valid(pkt_valid), .fifo_full(fifo_full), .lfd_state(lfd_state), 
+									.ld_state(ld_state), .laf_state(laf_state), .full_state(full_state), .detect_add(detect_add), 
+									.rst_int_reg(rst_int_reg), .data_in(data_in), .dout(dout), .parity_done(parity_done), .low_pkt_valid(low_pkt_valid), 
+									.err(err)
+								);
+	
+	task initialize;
+		begin 
+			resetn = 1'b1;
+			{clock, pkt_valid, fifo_full, lfd_state, ld_state, laf_state, full_state, detect_add, rst_int_reg, data_in} = 0;
+		end 
+	endtask
+	
+	task reset_dut;
+		begin 
+			@(negedge clock) resetn = 1'b0;
+			@(negedge clock) resetn = 1'b1;
+		end 
+	endtask
+	
+	task packet_generation;
+		begin
+			//header
+			@(negedge clock)
+			payload_len = 6'd13;
+			addr = 2'b10; 
+			parity = 1'b0;
+			detect_add = 1'b1;
+			pkt_valid = 1'b1;
+			
+			header = {payload_len, addr};
+
+			data_in = header;
+			parity = parity ^ data_in;
+			
+			@(negedge clock)
+			detect_add = 1'b0;
+			lfd_state = 1'b1;
+			
+			//payload
+			for(i = 0; i < payload_len; i = i + 1)
+				begin 
+					@(negedge clock)
+					
+					fifo_full = 1'b0;
+					lfd_state = 1'b0;
+					ld_state = 1'b1;
+					payload_data = {$random} % 255;
+					data_in = payload_data;
+					parity = parity ^ data_in;
+				end
+			
+			//parity
+			@(negedge clock)
+			pkt_valid = 1'b0;
+			ld_state = 1'b1;
+			data_in = parity;
+			
+			@(negedge clock)
+			fifo_full = 1'b1;
+			data_in = 8'd77;
+			laf_state = 1'b1;
+			@(negedge clock);
+			
+		end 
+	endtask
+	
+	task pkt_gen_10;
+		begin 
+			//header
+			@(negedge clock)
+			payload_len = 6'd10;
+			addr = 2'b01;
+			parity = 1'b0;
+			
+			detect_add = 1'b1;
+			pkt_valid = 1'b1;
+			
+			header = {payload_len, addr};
+			
+			data_in = header;
+			parity = parity ^ data_in;
+			
+			@(negedge clock)
+			lfd_state = 1'b1;
+			detect_add = 1'b0;
+			
+			//payload
+			for(i = 0; i < payload_len; i = i + 1)
+				begin
+					@(negedge clock)
+						lfd_state = 1'b0;
+						ld_state = 1'b1;
+						fifo_full = 1'b0;
+						
+						payload_data = {$random} % 250;
+						data_in = payload_data;
+						parity = parity ^ data_in;
+				end
+
+			//parity
+			@(negedge clock)
+			ld_state = 1'b1;
+			pkt_valid = 1'b0;
+			
+			data_in = parity;
+			
+			//full state
+			@(negedge clock)
+			fifo_full = 1'b1;
+			
+			data_in = 8'd27;
+			
+			
+			laf_state = 1'b1;
+			@(negedge clock);
+		end 
+	endtask
+	
+	always #10 clock = ~clock;
+	
+	initial 
+		begin 
+			initialize;
+			reset_dut;
+			
+			packet_generation;
+			
+			initialize;
+			reset_dut;
+			pkt_gen_10;
+			
+		end
+endmodule
+
+```
 
 ### 5.3 Simulation Results
 
-<!-- Insert Register ModelSim Simulation Waveform Here -->
+<img width="1917" height="1140" alt="router_reg" src="https://github.com/user-attachments/assets/ebd454da-cd6b-42d4-b7b9-eacac778f19b" />
 
 ## 6. Finite State Machine (FSM)
 
