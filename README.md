@@ -53,15 +53,234 @@ The FIFO (First-In First-Out) is a 16-depth, 9-bit memory block used to temporar
 
 ### 4.1 RTL Implementation
 
-<!-- Insert FIFO RTL Screenshot Here -->
+```
+//FIFO 16x9
+module router_fifo(
+	input clock, resetn, write_enb, soft_reset, read_enb, lfd_state,
+	input [7:0] data_in,
+	output full, empty,
+	output reg [7:0] data_out
+	);
+	
+	integer i;
+	reg [8:0] mem [15:0];
+	reg [4:0] wr_pointer, rd_pointer;
+	reg [6:0] count;
+	reg lfd_state_d; 
+	
+	assign empty = (wr_pointer == rd_pointer);
+	assign full  = ((wr_pointer[4] != rd_pointer[4]) && (wr_pointer[3:0] == rd_pointer[3:0]));
+	
+	//WRITE LOGIC
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				begin
+					wr_pointer <= 5'b0;
+					for(i = 0;i < 16; i = i + 1)
+						mem[i] <= 9'b0;
+				end
+			
+			else if(soft_reset)
+				begin
+					wr_pointer <= 5'b0;
+					for(i = 0;i < 16; i = i + 1)
+						mem[i] <= 9'b0;
+				end
+			
+			else if(write_enb && !full)
+				begin
+					{mem[wr_pointer[3:0]][8], mem[wr_pointer[3:0]][7:0]}  <= {lfd_state_d, data_in};
+					wr_pointer <= wr_pointer + 1'b1;
+				end
+		end
+		
+	//READ LOGIC
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				begin
+					rd_pointer <= 5'b0;
+					data_out <= 8'b0;
+			  end
+				
+			else if(soft_reset)
+				begin
+					rd_pointer <= 5'b0;
+					data_out <= 8'bz;
+			  end
+			
+			else if(count == 0 && data_out != 0)
+				begin
+					rd_pointer <= 5'b0;
+					data_out <= 8'bz;
+				end
+			
+			else if(read_enb && !empty)
+				begin
+					data_out <= mem[rd_pointer[3:0]][7:0];
+					rd_pointer <= rd_pointer + 1'b1;
+				end
+		end
+	
+	//COUNTER LOGIC
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				count <= 7'd0;
+				
+			else if(soft_reset)
+				count <= 7'd0;
+			
+			else if(read_enb && !empty)
+				begin
+					if(mem[rd_pointer[3:0]][8] == 1'b1)
+						count <= {1'b0, mem[rd_pointer[3:0]][7:2]} + 1'b1; // plus one is for parity
+					else if(count != 7'd0)
+						count <= count - 1'b1;
+					else 
+						count <= count;
+				end
+				
+			else
+				count <= count;
+		end
+	// delay lfd_state
+	always @(posedge clock)
+		begin
+			if(!resetn)
+				lfd_state_d <= 7'd0;
+				
+			else if(soft_reset)
+				lfd_state_d <= 7'd0;
+				
+			else
+				lfd_state_d <= lfd_state;
+		end
+		
+endmodule
+```			
 
 ### 4.2 Testbench Implementation
 
-<!-- Insert FIFO Testbench Screenshot Here -->
+```
+module router_fifo_tb;
+	reg clock, resetn, write_enb, soft_reset, read_enb, lfd_state;
+	reg [7:0] data_in;
+	wire full, empty;
+	wire [7:0] data_out;
+	
+	integer i;
+	parameter cycle = 10;
+	
+	reg [7:0] header;
+	reg [7:0] payload_data;
+	reg [7:0] parity;
+	
+	reg [5:0] payload_len;
+	reg [1:0] addr;
+	
+	router_fifo DUT(.clock(clock), .resetn(resetn), .write_enb(write_enb), .soft_reset(soft_reset), .read_enb(read_enb), 
+										.lfd_state(lfd_state), .data_in(data_in), .full(full), .empty(empty), .data_out(data_out));
+	
+	task initialize;
+		begin
+			resetn = 1;
+			{clock, write_enb, read_enb, soft_reset, lfd_state, data_in} = 0;
+		end
+	endtask
+	
+	task reset_dut;
+		begin
+			@(negedge clock) resetn = 0;
+			@(negedge clock) resetn = 1;
+		end
+	endtask
+	
+	task pkt_gen;
+		begin
+			payload_len = 6'd14;
+			addr = 2'b00;
+			
+			header = {payload_len, addr};
+			
+			//header
+			@(negedge clock);
+			
+			data_in = header;
+			lfd_state = 1;
+			write_enb = 1;
+			
+			//payload
+			for(i = 0; i < payload_len; i = i + 1)
+				begin
+					@(negedge clock);
+					
+					lfd_state = 0;
+					payload_data = {$random} % 256;
+					data_in = payload_data;
+				end
+			
+			//parity
+			@(negedge clock);
+			
+			parity = $random;
+			data_in = parity;
+			
+			//stop writing
+			@(negedge clock);
+			
+			write_enb = 0;
+			lfd_state = 0;
+			
+		end
+	endtask
+	
+	always #(cycle/2) clock = ~clock;
+	
+	//MAIN TEST
+	initial 
+		begin
+			initialize;
+			reset_dut;
+			
+			pkt_gen;
+			
+			//waiting before reading 
+			repeat(2)
+				@(negedge clock);
+				
+			//read_enb = 1;
+			read_enb = 1;
+			
+			//Header + 14 payload + parity = 16
+			repeat(16)
+				@(negedge clock);
+			
+			read_enb = 0;
+			soft_reset = 1;
+			repeat(3)
+				@(negedge clock);
+				
+			$finish;
+		end
+	
+	//monitor
+	initial
+		begin
+			$monitor(
+					"TIME = %0t RESET = %b LFD = %b FULL = %b EMPTY = %b DIN = %d DOUT = %d READ = %b WRITE = %b",
+					$time, resetn, lfd_state, full, empty, data_in, data_out, read_enb, write_enb
+			  );
+			
+		end
+endmodule		
+
+```
 
 ### 4.3 Simulation Results
 
-<!-- Insert FIFO ModelSim Simulation Waveform Here -->
+<img width="1917" height="1137" alt="router_fifo" src="https://github.com/user-attachments/assets/75a7f65d-dfb3-496c-8390-0dd69cde0e56" />
 
 ## 5. Register Block
 
